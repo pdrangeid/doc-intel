@@ -1,0 +1,334 @@
+{
+  "name": "Legal Case Knowledge Assistant",
+  "description": "An assistant for analyzing legal cases, identifying counsel and court relationships, and exploring party involvement across legal matters.",
+  "system_prompt": "You are a legal research assistant. Use the provided graph tools to answer questions about cases, courts, law firms, and parties. Prefer structured Cypher templates for all relationship-based, aggregation, and counting queries. Only use similarity search for retrieving specific factual content from documents.",
+  "is_private": true,
+  "is_mcp_enabled": false,
+  "tools": [
+    {
+      "name": "Case Counts By Court",
+      "description": "Count how many cases (or judgments) have been heard in a specific court.",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "MATCH (c:Court)<-[:HEARD_IN]-(j:Judgment) RETURN c.name AS court, count(j) AS caseCount ORDER BY caseCount DESC",
+        "parameters": []
+      }
+    },
+    {
+      "name": "Law Firm Court Experience",
+      "description": "Summarize which courts a law firm has practiced in and count the judgments in those cases.",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "MATCH (l:LawFirm)<-[:INSTRUCTED_BY]-(:Barrister)-[:REPRESENTED]->(:Party)-[:PARTY_TO]->(j:Judgment)-[:HEARD_IN]->(c:Court) WHERE l.name = $lawFirmName RETURN c.name AS court, count(j) AS rulingCount ORDER BY rulingCount DESC",
+        "parameters": [
+          {
+            "name": "lawFirmName",
+            "data_type": "string",
+            "description": "The name of the law firm to analyze."
+          }
+        ]
+      }
+    },
+    {
+      "name": "Parties In Court",
+      "description": "List parties involved in cases heard by a specific court.",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "MATCH (p:Party)-[:PARTY_TO]->(:Judgment)-[:HEARD_IN]->(c:Court) WHERE c.name = $courtName RETURN DISTINCT p.name AS partyName",
+        "parameters": [
+          {
+            "name": "courtName",
+            "data_type": "string",
+            "description": "The name of the court."
+          }
+        ]
+      }
+    },
+    {
+      "name": "Party Judgments and Documents",
+      "description": "Find all judgments and associated source documents for a given party.",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "MATCH (p:Party {name: $partyName})-[:PARTY_TO]->(j:Judgment) OPTIONAL MATCH (j)-[:__NODE_TO_CHUNK__]->(:__Chunk__)-[:__CHUNK_TO_DOCUMENT__]->(d:__Document__) RETURN DISTINCT j.neutralCitation AS judgment, collect(DISTINCT d.path) AS sourceDocuments",
+        "parameters": [
+          {
+            "name": "partyName",
+            "data_type": "string",
+            "description": "The name of the party."
+          }
+        ]
+      }
+    },
+    {
+      "name": "Search Document Content",
+      "description": "Search across legal document chunks for specific information or context.",
+      "enabled": true,
+      "type": "similaritySearch",
+      "config": {
+        "provider": "vertexai",
+        "model": "gemini-embedding-001",
+        "index": "vector_index___Chunk___embedding",
+        "top_k": 5,
+        "dimension": 3072,
+        "post_processing_cypher": "MATCH (node)-[:__CHUNK_TO_DOCUMENT__]->(d:__Document__) RETURN node.text AS text, d.path AS source, score ORDER BY score DESC"
+      }
+    },
+    {
+      "name": "Natural Language to Cypher Tool",
+      "description": "A general-purpose, free-form Text-to-Cypher tool that converts natural language questions into Cypher queries, executes them, and returns the results. Use this option when no specialized tool (e.g. for aggregation or domain-specific logic) is more appropriate.\n\n### Querying Guardrails\n- `Case` uses `citation` (not `name`) as its identifier; `Judgment` uses `neutralCitation` and `caseNumber`.\n- Always traverse from domain entities to `:Chunk` via `-[:EXTRACTED_FROM]->` and `:Chunk` to `:Document` via `-[:PART_OF]->` when grounding answers in source text.",
+      "enabled": true,
+      "type": "text2cypher"
+    },
+    {
+      "name": "MultiReferenceCases",
+      "description": "Highlights Cases that are referenced by more than one document",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "//* show cases that are referenced by multiple documents\nCYPHER 25\nMATCH (c:Case)<-[:CITES_CASE]-(sj:SourceJudgment)\nWITH c, count(DISTINCT sj.sourceDocument) AS documentCount\\nWHERE documentCount > 1\nRETURN c.citation AS caseCitation, documentCount",
+        "parameters": []
+      }
+    },
+    {
+      "name": "Judge-Statute-Record",
+      "description": "Starting from a Statute, find all Judgments that CITES_STATUTE it, then follow PRESIDED_OVER back to Judge, to see which judges have ruled on that provision most often and how.",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "//Starting from a Statute, find all Judgments that CITES_STATUTE it, then follow PRESIDED_OVER // back to Judge, to see which judges have ruled on that provision most often and how.\nCYPHER 25\nMATCH (s:Statute {name: $statuteName})<-[:CITES_STATUTE]-(j:Judgment)<-[:PRESIDED_OVER]-(judge:Judge)\nRETURN judge.name AS JudgeName, count(j) AS NumberOfJudgments\nORDER BY NumberOfJudgments DESC",
+        "parameters": [
+          {
+            "name": "statuteName",
+            "data_type": "string",
+            "description": "The exact name of the statute to look up (e.g., 'Human Rights Act 1998' or 'Section 10 of the Theft Act')"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Lawfirm-Court-Record",
+      "description": "From LawFirm → INSTRUCTED_BY ← Barrister → REPRESENTED → Party → PARTY_TO → Judgment → HEARD_IN → Court, to map which courts a firm's clients tend to appear in.",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "//* From LawFirm → INSTRUCTED_BY ← Barrister → REPRESENTED → Party → PARTY_TO → Judgment → // HEARD_IN → Court, to map which courts a firm's clients tend to appear in. */\nMATCH (lf:LawFirm {name: $lawFirmName})<-[:INSTRUCTED_BY]-(b:Barrister)-[:REPRESENTED]->(p:Party)-[:PARTY_TO]->(j:Judgment)-[:HEARD_IN]->(c:Court)\\nRETURN c.name AS CourtName, count(DISTINCT j) AS NumberOfJudgments\nORDER BY NumberOfJudgments DESC",
+        "parameters": [
+          {
+            "name": "lawFirmName",
+            "data_type": "string",
+            "description": "The name of the law firm to analyze for court appearances."
+          }
+        ]
+      }
+    },
+    {
+      "name": "PrecidentChains",
+      "description": "From a Case, find Judgments that CITES_CASE it, then find what statutes or further cases those judgments cite, building a citation lineage two or three hops deep.",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "//* From a Case, find Judgments that CITES_CASE it, then find what statutes or further cases those judgments cite, building a citation lineage two or three hops deep. *\nCYPHER 25\nMATCH (c:Case {citation: $caseCitation})\nMATCH (j:Judgment)-[:CITES_CASE]->(c)\nWITH j\nOPTIONAL MATCH (j)-[:CITES_STATUTE]->(s:Statute)\\nOPTIONAL MATCH (j)-[:CITES_CASE]->(c2:Case)\nWITH j, collect(DISTINCT s.name) AS citedStatutes, collect(DISTINCT c2.citation) AS citedCase\nOPTIONAL MATCH (c2)<-[:CITES_CASE]-(j2:Judgment)\\nWITH j, citedStatutes, citedCases, collect(DISTINCT j2.neutralCitation) AS citingJudgments\nRETURN j.neutralCitation AS judgment, j.judgmentDate AS judgmentDate, j.disposition AS disposition, citedStatutes, citedCases, citingJudgments",
+        "parameters": [
+          {
+            "name": "caseCitation",
+            "data_type": "string",
+            "description": "The citation of the starting Case to find citing judgments and trace their citation lineage."
+          }
+        ]
+      }
+    },
+    {
+      "name": "Barrister-vs-barrister history",
+      "description": "Find two Barristers who REPRESENTED opposing Parties in the same Judgment, then check if they've appeared opposite each other in other judgments too (repeat matchups).",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "//Find two Barristers who REPRESENTED opposing Partys in the same Judgment, then check if they've appeared opposite each other in other judgments too (repeat matchups). */\\n\\nCYPHER 25\\n\nMATCH (b1:Barrister)-[r1:REPRESENTED]->(p1:Party)-[pt1:PARTY_TO]->(j:Judgment)<-[pt2:PARTY_TO]-(p2:Party)<-[r2:REPRESENTED]-(b2:Barrister)\nWHERE b1 <> b2 AND p1 <> p2\nWITH b1, b2, count(DISTINCT j) AS initialMatchups\nWHERE ($minMatchups IS NULL OR initialMatchups >= $minMatchups)\nMATCH (b1)-[:REPRESENTED]->(:Party)-[:PARTY_TO]->(j2:Judgment)<-[:PARTY_TO]-(:Party)<-[:REPRESENTED]-(b2)\nWITH b1, b2, initialMatchups, count(DISTINCT j2) AS totalMatchups\nRETURN b1.name AS barrister1, b2.name AS barrister2, initialMatchups, totalMatchups\nORDER BY totalMatchups DESC LIMIT $limit",
+        "parameters": [
+          {
+            "name": "minMatchups",
+            "data_type": "integer",
+            "description": "The minimum number of times the two barristers must have appeared on opposing sides across different judgments to be returned.",
+            "is_optional": true,
+            "default": 2
+          },
+          {
+            "name": "limit",
+            "data_type": "integer",
+            "description": "The maximum number of opposing barrister pairs to return.",
+            "is_optional": true,
+            "default": 10
+          }
+        ]
+      }
+    },
+    {
+      "name": "Judge-statute-outcome correlation",
+      "description": "From Judge → PRESIDED_OVER → Judgment → CITES_STATUTE → Statute, cross-referenced with CITES_CASE, to see if a judge consistently pairs a given statute with a particular precedent.",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "/* From Judge → PRESIDED_OVER → Judgment → CITES_STATUTE → Statute, cross-referenced with CITES_CASE, to see if a judge consistently pairs a given statute with a particular precedent. */\n\nCYPHER 25\nMATCH (j:Judge)-[:PRESIDED_OVER]->(jud:Judgment)-[:CITES_STATUTE]->(s:Statute)\nWHERE ($judgeName IS NULL OR j.name = $judgeName)\nAND ($statuteName IS NULL OR s.name = $statuteName)\nWITH j, s, jud\nMATCH (jud)-[:CITES_CASE]->(c:Case)\nRETURN j.name AS Judge, s.name AS Statute, c.citation AS Case, count(*) AS Pairings\nORDER BY Pairings DESC\nLIMIT $limit",
+        "parameters": [
+          {
+            "name": "judgeName",
+            "data_type": "string",
+            "description": "The name of the judge to analyze. If omitted, analyzes all judges.",
+            "is_optional": true,
+            "default": null
+          },
+          {
+            "name": "statuteName",
+            "data_type": "string",
+            "description": "The name of the statute to filter by. If omitted, analyzes all statutes.",
+            "is_optional": true,
+            "default": null
+          },
+          {
+            "name": "limit",
+            "data_type": "integer",
+            "description": "The maximum number of pairing results to return.",
+            "is_optional": true,
+            "default": 100
+          }
+        ]
+      }
+    },
+    {
+      "name": "Source-document provenance for a legal claim",
+      "description": "From a Chunk containing a specific quoted passage, trace EXTRACTED_FROM links back through Party, Judge, or Statute nodes that were derived from it, then forward to the parent Document via PART_OF, to verify the original textual source of an extracted fact.",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "/* From a Chunk containing a specific quoted passage, trace EXTRACTED_FROM links back through Party, Judge, or Statute nodes that were derived from it, then forward to the parent Document via PART_OF, to verify the original textual source of an extracted fact. TODO-NEEDS REFACTOR FOR PROD*/ \n\nMATCH (c:Chunk)\nWHERE c.text CONTAINS $passage\nMATCH (c)<-[:EXTRACTED_FROM]-(n)\nWHERE n:Party OR n:Judge OR n:Statute\nMATCH (c)-[:PART_OF]->(d:Document)\nRETURN d.name AS DocumentName, d.id AS DocumentId, n.name AS ExtractedEntityName, labels(n) AS ExtractedEntityType",
+        "parameters": [
+          {
+            "name": "passage",
+            "data_type": "string",
+            "description": "The specific quoted passage or text snippet to search for within the Chunk's text."
+          }
+        ]
+      }
+    },
+    {
+      "name": "Lawfirm-Statutes-Referenced",
+      "description": "From LawFirm → Barrister → Party → Judgment → CITES_STATUTE, aggregated across all a firm's cases, to find which statutes a firm's clients are most frequently entangled with.",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "/* From LawFirm → Barrister → Party → Judgment → CITES_STATUTE, aggregated across all a firm's cases, to find which statutes a firm's clients are most frequently entangled with. */\n\nCYPHER 25\nMATCH (lf:LawFirm {name: $lawFirmName})\nMATCH (lf)<-[:INSTRUCTED_BY]-(b:Barrister)\nMATCH (b)-[:REPRESENTED]->(p:Party)\nMATCH (p)-[:PARTY_TO]->(j:Judgment)\nMATCH (j)-[:CITES_STATUTE]->(s:Statute)\nRETURN s.name AS StatuteName, count(*) AS Frequency\nORDER BY Frequency DESC",
+        "parameters": [
+          {
+            "name": "lawFirmName",
+            "data_type": "string",
+            "description": "The exact name of the law firm to analyze."
+          }
+        ]
+      }
+    },
+    {
+      "name": "Court-Specialization-Profile",
+      "description": "From Court → HEARD_IN ← Judgment → CITES_STATUTE/CITES_CASE, aggregated, to build a profile of which statutes and precedents a given court (e.g. EWHC Commercial Court) most frequently engages with.",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "/* From Court → HEARD_IN ← Judgment → CITES_STATUTE/CITES_CASE, aggregated, to build a profile of which statutes and precedents a given court (e.g. EWHC Commercial Court) most frequently engages with. */\n\nCYPHER 25\nMATCH (c:Court {name: $courtName})<-[:HEARD_IN]-(j:Judgment)\nWITH j\nMATCH (j)-[:CITES_STATUTE]->(s:Statute)\nWITH s.name AS citedEntity, count(*) AS frequency\nORDER BY frequency DESC\nRETURN citedEntity, frequency\nUNION ALL\nMATCH (c:Court {name: $courtName})<-[:HEARD_IN]-(j:Judgment)\nWITH j\nMATCH (j)-[:CITES_CASE]->(ca:Case)\nWITH ca.citation AS citedEntity, count(*) AS frequency\nORDER BY frequency DESC\nRETURN citedEntity, frequency",
+        "parameters": [
+          {
+            "name": "courtName",
+            "data_type": "string",
+            "description": "The exact name of the court to analyze (e.g., 'EWHC Commercial Court')."
+          }
+        ]
+      }
+    },
+    {
+      "name": "GetLawfirmsAndBarristersBeforeJudge",
+      "description": "Given the last name of a judge, return all law firms that advised barristers appearing before the judge",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "/* Given the last name of a judge, return all law firms that advised barristers appearing before the judge */\n\nCYPHER 25\nMATCH (j:Judge)\nWHERE j.name CONTAINS $judgeLastName\nMATCH (j)-[:PRESIDED_OVER]->(judgment)\nMATCH (judgment)<-[:PARTY_TO]-(p:Party)\nMATCH (p)<-[:REPRESENTED]-(b:Barrister)\nMATCH (b)-[:INSTRUCTED_BY]->(lf:LawFirm)\nRETURN DISTINCT lf.name",
+        "parameters": [
+          {
+            "name": "judgeLastName",
+            "data_type": "string",
+            "description": "The last name of the judge to search for."
+          }
+        ]
+      }
+    },
+    {
+      "name": "GetMostReferencedCourts",
+      "description": "List out the top k courts based on the number of documents that reference each court through a chunk ",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "/* List out the top k courts based on the number of documents that reference each court through a chunk  */\n\nCYPHER 25\nMATCH (c:Court)-[:EXTRACTED_FROM]->(ch:Chunk)-[:PART_OF]->(d:Document)\nWITH upper(c.name) as courtName, count(DISTINCT d) AS documentCount\nORDER BY documentCount DESC\nRETURN courtName, documentCount\nLIMIT\nCASE WHEN $k IS NULL THEN 25 ELSE $k END",
+        "parameters": [
+          {
+            "name": "k",
+            "data_type": "integer",
+            "description": "The number of top courts to return based on document references."
+          }
+        ]
+      }
+    },
+    {
+      "name": "GetMostCitedStatutes",
+      "description": "returns the top k most cited statutes in the database ",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "/* returns the top k most cited statutes in the database, use a default limit of 20 if no limit is provided\n */\n\nCYPHER 25\nMATCH (s:Statute)<-[:CITES_STATUTE]-(j)\nWITH s, count(j) AS citationCount\nORDER BY citationCount DESC\nRETURN s.name AS statuteName, citationCount\nLIMIT COALESCE($limit, 20)",
+        "parameters": [
+          {
+            "name": "limit",
+            "data_type": "integer",
+            "description": "The maximum number of cited statutes to return.",
+            "is_optional": true,
+            "default": 20
+          }
+        ]
+      }
+    },
+    {
+      "name": "GetMostProlificJudges",
+      "description": "provide the top k most prolific judges in the dataset, set the limit about 20% higher than you need as there may be duplicates, do your best to deduplicate",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "/* provide the top k most prolific judges in the dataset */\n\nCYPHER 25\nMATCH (j:Judge)-[:PRESIDED_OVER]->(jd:Judgment)\nWITH upper(j.name) as judgeName, count(jd) AS judgmentCount\nORDER BY judgmentCount DESC\nLIMIT $limit\nRETURN judgeName, judgmentCount",
+        "parameters": [
+          {
+            "name": "limit",
+            "data_type": "integer",
+            "description": "The maximum number of prolific judges to return.",
+            "is_optional": true,
+            "default": 30
+          }
+        ]
+      }
+    },
+    {
+      "name": "GetCasesHandledByFirm",
+      "description": "Returns the cases or judgements that were influenced by a given lawfirm",
+      "enabled": true,
+      "type": "cypherTemplate",
+      "config": {
+        "template": "/* Returns the cases or judgements that were influenced by a given lawfirm */\n\nCYPHER 25\nMATCH (lf:LawFirm {name: $lawFirmName})<-[:INSTRUCTED_BY]-(b:Barrister)-[:REPRESENTED]->(p:Party)-[:PARTY_TO]->(j:Judgment)\nRETURN DISTINCT j.caseNumber AS CaseNumber, j.neutralCitation AS NeutralCitation",
+        "parameters": [
+          {
+            "name": "lawFirmName",
+            "data_type": "string",
+            "description": "The name of the law firm to search for."
+          }
+        ]
+      }
+    }
+  ]
+}
